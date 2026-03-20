@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { BrowserProvider, Contract } from 'ethers'
+import { BrowserProvider, Contract, JsonRpcProvider } from 'ethers'
 import ABI from './abi.json'
 import {
   CONTRACT_ADDRESS,
@@ -24,9 +24,33 @@ function App() {
   const [historyLoading, setHistoryLoading] = useState(false)
   const [voteHistory, setVoteHistory] = useState([])
 
+  const rpcProvider = new JsonRpcProvider('http://127.0.0.1:7545')
+
+  const getMetaMaskProvider = () => {
+    if (!window.ethereum) return null
+
+    if (window.ethereum.providers?.length) {
+      const metaMaskProvider = window.ethereum.providers.find(
+        (provider) => provider.isMetaMask && !provider.isBraveWallet
+      )
+      return metaMaskProvider || null
+    }
+
+    if (window.ethereum.isMetaMask && !window.ethereum.isBraveWallet) {
+      return window.ethereum
+    }
+
+    return null
+  }
+
   const shortAddress = (addr) => {
     if (!addr) return ''
     return `${addr.slice(0, 6)}...${addr.slice(-4)}`
+  }
+
+  const shortHash = (hash) => {
+    if (!hash) return ''
+    return `${hash.slice(0, 10)}...${hash.slice(-6)}`
   }
 
   const getReadOnlyContract = (providerInstance) => {
@@ -51,6 +75,7 @@ function App() {
       }
 
       setResults(data)
+      setMessageErreur('')
     } catch (error) {
       console.error(error)
       setMessageErreur("Erreur lors du chargement des résultats.")
@@ -68,17 +93,12 @@ function App() {
   }
 
   const initializeApp = async () => {
-    if (!window.ethereum) {
-      setMessageErreur("MetaMask n'est pas détecté.")
-      return
-    }
-
     try {
-      const providerInstance = new BrowserProvider(window.ethereum)
-      setEthProvider(providerInstance)
-      await fetchCandidates(providerInstance)
+      await fetchCandidates(rpcProvider)
+      setEthProvider(rpcProvider)
     } catch (error) {
       console.error(error)
+      setMessageErreur("Erreur lors du chargement des résultats.")
     }
   }
 
@@ -90,15 +110,50 @@ function App() {
     try {
       setMessageErreur('')
 
-      if (!window.ethereum) {
-        setMessageErreur("Veuillez installer MetaMask.")
+      const metaMask = getMetaMaskProvider()
+
+      if (!metaMask) {
+        setMessageErreur("MetaMask n'est pas détecté.")
         return
       }
 
-      const providerInstance = new BrowserProvider(window.ethereum)
-      await providerInstance.send('eth_requestAccounts', [])
+      await metaMask.request({ method: 'eth_requestAccounts' })
 
+      let currentChainId = await metaMask.request({ method: 'eth_chainId' })
+      console.log('Chain ID detecte :', currentChainId)
+
+      if (currentChainId !== '0x539') {
+        try {
+          await metaMask.request({
+            method: 'wallet_switchEthereumChain',
+            params: [{ chainId: '0x539' }],
+          })
+        } catch (switchError) {
+          if (switchError.code === 4902) {
+            await metaMask.request({
+              method: 'wallet_addEthereumChain',
+              params: [
+                {
+                  chainId: '0x539',
+                  chainName: 'Ganache',
+                  rpcUrls: ['http://127.0.0.1:7545'],
+                  nativeCurrency: {
+                    name: 'ETH',
+                    symbol: 'ETH',
+                    decimals: 18,
+                  },
+                },
+              ],
+            })
+          } else {
+            throw switchError
+          }
+        }
+      }
+
+      const providerInstance = new BrowserProvider(metaMask)
       const network = await providerInstance.getNetwork()
+      console.log('Chain ID final :', network.chainId.toString())
 
       if (network.chainId !== BigInt(EXPECTED_CHAIN_ID)) {
         setMessageErreur(`Merci de vous connecter au réseau ${EXPECTED_NETWORK_NAME}.`)
@@ -111,22 +166,30 @@ function App() {
       setWalletAddress(address)
       setEthProvider(providerInstance)
 
-      await fetchCandidates(providerInstance)
+      await fetchCandidates(rpcProvider)
       await fetchCooldown(providerInstance, address)
+      setMessageErreur('')
     } catch (error) {
       console.error(error)
       setMessageErreur(
         error?.code === 4001
           ? 'Connexion refusée par l’utilisateur.'
-          : 'Impossible de connecter le wallet.'
+          : `Impossible de connecter le wallet : ${error.message}`
       )
     }
   }
 
   const handleVote = async (candidateId) => {
     try {
-      if (!ethProvider || !walletAddress) {
+      if (!walletAddress) {
         setMessageErreur("Vous devez d'abord connecter votre wallet.")
+        return
+      }
+
+      const metaMask = getMetaMaskProvider()
+
+      if (!metaMask) {
+        setMessageErreur("MetaMask n'est pas détecté.")
         return
       }
 
@@ -135,7 +198,8 @@ function App() {
       setCurrentTxHash('')
       setConfirmedBlock(null)
 
-      const signer = await ethProvider.getSigner()
+      const providerInstance = new BrowserProvider(metaMask)
+      const signer = await providerInstance.getSigner()
       const contractWithSigner = new Contract(CONTRACT_ADDRESS, ABI, signer)
 
       const timeLeft = await contractWithSigner.getTimeUntilNextVote(walletAddress)
@@ -152,8 +216,8 @@ function App() {
       const receipt = await transaction.wait()
       setConfirmedBlock(receipt.blockNumber)
 
-      await fetchCandidates(ethProvider)
-      await fetchCooldown(ethProvider, walletAddress)
+      await fetchCandidates(rpcProvider)
+      await fetchCooldown(providerInstance, walletAddress)
     } catch (error) {
       console.error(error)
       setMessageErreur(
@@ -180,11 +244,9 @@ function App() {
   }, [remainingTime])
 
   useEffect(() => {
-    if (!ethProvider) return
+    const contract = getReadOnlyContract(rpcProvider)
 
-    const contract = getReadOnlyContract(ethProvider)
-
-    const onVoteDetected = async (voter, candidateIndex) => {
+    const onVoteDetected = async (voter, candidateIndex, timestamp) => {
       try {
         const candidateId = Number(candidateIndex)
 
@@ -200,38 +262,37 @@ function App() {
         setRecentVote({
           voter: shortAddress(voter),
           candidate: candidateName,
+          timestamp: Number(timestamp),
         })
 
-        await fetchCandidates(ethProvider)
+        await fetchCandidates(rpcProvider)
       } catch (error) {
         console.error(error)
       }
     }
 
-    contract.on('Voted', onVoteDetected)
+    contract.on('VoteRecorded', onVoteDetected)
 
     return () => {
-      contract.off('Voted', onVoteDetected)
+      contract.off('VoteRecorded', onVoteDetected)
     }
-  }, [ethProvider])
+  }, [])
 
   const loadVoteHistory = async () => {
-    if (!ethProvider) return
-
     setHistoryLoading(true)
 
     try {
-      const contract = getReadOnlyContract(ethProvider)
-      const events = await contract.queryFilter(contract.filters.Voted(), -1000)
+      const contract = getReadOnlyContract(rpcProvider)
+      const events = await contract.queryFilter(contract.filters.VoteRecorded(), -1000)
       const latestEvents = events.slice(-20).reverse()
 
       const formattedEvents = await Promise.all(
         latestEvents.map(async (event) => {
-          const candidateId = Number(event.args[1])
           const voterAddress = event.args[0]
+          const candidateId = Number(event.args[1])
+          const eventTimestamp = Number(event.args[2])
 
           let candidateName = `Candidat #${candidateId}`
-          let blockTimestamp = null
           let gasSpent = null
 
           try {
@@ -242,14 +303,7 @@ function App() {
           }
 
           try {
-            const block = await ethProvider.getBlock(event.blockNumber)
-            blockTimestamp = block?.timestamp ?? null
-          } catch (error) {
-            console.error(error)
-          }
-
-          try {
-            const receipt = await ethProvider.getTransactionReceipt(event.transactionHash)
+            const receipt = await rpcProvider.getTransactionReceipt(event.transactionHash)
             gasSpent = receipt?.gasUsed ? Number(receipt.gasUsed) : null
           } catch (error) {
             console.error(error)
@@ -260,7 +314,7 @@ function App() {
             block: event.blockNumber,
             voter: voterAddress,
             candidate: candidateName,
-            timestamp: blockTimestamp,
+            timestamp: eventTimestamp,
             gasUsed: gasSpent,
           }
         })
@@ -276,10 +330,10 @@ function App() {
   }
 
   useEffect(() => {
-    if (historyVisible && ethProvider) {
+    if (historyVisible) {
       loadVoteHistory()
     }
-  }, [historyVisible, ethProvider])
+  }, [historyVisible])
 
   return (
     <div
@@ -422,15 +476,7 @@ function App() {
                 <tbody>
                   {voteHistory.map((item, index) => (
                     <tr key={index}>
-                      <td>
-                        <a
-                          href={`https://sepolia.etherscan.io/tx/${item.hash}`}
-                          target="_blank"
-                          rel="noreferrer"
-                        >
-                          {item.hash.slice(0, 10)}...{item.hash.slice(-6)}
-                        </a>
-                      </td>
+                      <td>{shortHash(item.hash)}</td>
                       <td>{item.block}</td>
                       <td>{shortAddress(item.voter)}</td>
                       <td>{item.candidate}</td>
